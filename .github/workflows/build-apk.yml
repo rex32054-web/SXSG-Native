@@ -1,0 +1,232 @@
+
+name: Build SXSG-Native APK
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sxsg-native-apk-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-apk:
+    name: Build Android ARM64 APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - name: Checkout fork
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          lfs: true
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Install Python requirements
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt
+
+      - name: Install Android SDK, NDK and build tools
+        run: |
+          set -euo pipefail
+
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+          if [[ -z "$SDK_ROOT" ]]; then
+            echo "::error::Android SDK not found."
+            exit 1
+          fi
+
+          SDKMANAGER="$(command -v sdkmanager || true)"
+          if [[ -z "$SDKMANAGER" ]]; then
+            SDKMANAGER="$(find "$SDK_ROOT/cmdline-tools" -type f -name sdkmanager -print -quit 2>/dev/null || true)"
+          fi
+
+          if [[ -z "$SDKMANAGER" ]]; then
+            echo "::error::Could not find sdkmanager."
+            exit 1
+          fi
+
+          yes | "$SDKMANAGER" --licenses >/dev/null || true
+
+          "$SDKMANAGER" --install \
+            "platforms;android-36" \
+            "build-tools;36.0.0" \
+            "ndk;27.2.12479018"
+
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=$SDK_ROOT/ndk/27.2.12479018" >> "$GITHUB_ENV"
+
+      - name: Download and verify official opt55 APK
+        run: |
+          set -euo pipefail
+
+          mkdir -p "$RUNNER_TEMP/opt55-download"
+          mkdir -p "$RUNNER_TEMP/opt55-extracted"
+          mkdir -p "$RUNNER_TEMP/sxsg-inputs"
+
+          APK="$RUNNER_TEMP/opt55-download/SXSG-Native.apk"
+
+          curl --fail --location --retry 3 --retry-all-errors \
+            "https://github.com/SFEZSergey/SXSG-Native/releases/download/opt55/SXSG-Native.apk" \
+            --output "$APK"
+
+          echo "26ad6725e80bd441a68ccda6e4231a589ee08c15f74b044c5fd1202578007387  $APK" | sha256sum --check -
+
+          unzip -q "$APK" -d "$RUNNER_TEMP/opt55-extracted"
+
+          EXTRACTED="$RUNNER_TEMP/opt55-extracted"
+          INPUTS="$RUNNER_TEMP/sxsg-inputs"
+
+          copy_required() {
+            local source="$1"
+            local destination="$2"
+
+            if [[ ! -f "$EXTRACTED/$source" ]]; then
+              echo "::error::Required file missing from opt55 APK: $source"
+
+              find "$EXTRACTED" -type f \
+                \( -name '*.dmsv' \
+                -o -name '*.sxmp' \
+                -o -name 'sxsg_mods.bin' \
+                -o -name 'libvulkan_freedreno.so' \
+                -o -name 'libadrenotools.so' \
+                -o -name 'libhook_impl.so' \
+                -o -name 'libmain_hook.so' \
+                -o -name 'libfile_redirect_hook.so' \
+                -o -name 'libgsl_alloc_hook.so' \) -print
+
+              exit 1
+            fi
+
+            mkdir -p "$(dirname "$INPUTS/$destination")"
+            cp "$EXTRACTED/$source" "$INPUTS/$destination"
+          }
+
+          copy_required \
+            "assets/patches/sxsg_mods.bin" \
+            "sxsg_mods.bin"
+
+          copy_required \
+            "assets/shaders/shadow.dmsv" \
+            "shadow.dmsv"
+
+          copy_required \
+            "assets/shaders/sonic.dmsv" \
+            "sonic.dmsv"
+
+          copy_required \
+            "lib/arm64-v8a/libvulkan_freedreno.so" \
+            "libvulkan_freedreno.so"
+
+          for library in \
+            libadrenotools.so \
+            libhook_impl.so \
+            libmain_hook.so \
+            libfile_redirect_hook.so \
+            libgsl_alloc_hook.so; do
+
+            copy_required \
+              "lib/arm64-v8a/$library" \
+              "adrenotools/$library"
+          done
+
+          echo "SXSG_INPUTS=$INPUTS" >> "$GITHUB_ENV"
+
+          echo "Extracted resources:"
+          find "$INPUTS" -type f -printf '%P (%s bytes)\n' | sort
+
+      - name: Build native ARM64 library
+        run: |
+          set -euo pipefail
+
+          python nxnative/dm/android/build.py \
+            --game 01005EA01C0FC000 \
+            --ndk "$ANDROID_NDK_HOME" \
+            --out "$RUNNER_TEMP/build-android" \
+            --lib \
+            --release \
+            --jobs 4
+
+          test -s "$RUNNER_TEMP/build-android/libdmhost.so"
+
+      - name: Generate temporary APK signing key
+        run: |
+          set -euo pipefail
+
+          mkdir -p "$RUNNER_TEMP/sxsg-signing"
+
+          python - <<'PY'
+          import json
+          import os
+          import sys
+          from pathlib import Path
+
+          sys.path.insert(0, "nxnative/dm/android/apk")
+          from apksign import cert, gen_key
+
+          key = gen_key()
+          certificate = cert(key)
+
+          payload = {
+              **{name: str(value) for name, value in key.items()},
+              "cert": certificate.hex(),
+          }
+
+          output = (
+              Path(os.environ["RUNNER_TEMP"])
+              / "sxsg-signing"
+              / "signing-key.json"
+          )
+
+          output.write_text(json.dumps(payload), encoding="utf-8")
+          print(f"Temporary signing key created: {output}")
+          PY
+
+      - name: Package and sign APK
+        run: |
+          set -euo pipefail
+
+          mkdir -p "$RUNNER_TEMP/dist"
+
+          python nxnative/dm/android/tools/pack_sxsg_apk.py \
+            --libdmhost "$RUNNER_TEMP/build-android/libdmhost.so" \
+            --sxmp "$SXSG_INPUTS/sxsg_mods.bin" \
+            --shadow-shaders "$SXSG_INPUTS/shadow.dmsv" \
+            --sonic-shaders "$SXSG_INPUTS/sonic.dmsv" \
+            --driver "$SXSG_INPUTS/libvulkan_freedreno.so" \
+            --adrenotools-dir "$SXSG_INPUTS/adrenotools" \
+            --key "$RUNNER_TEMP/sxsg-signing/signing-key.json" \
+            --sdk-root "$ANDROID_HOME" \
+            --ndk "$ANDROID_NDK_HOME" \
+            --version-code 62 \
+            --version-name "1.00-fork" \
+            --out "$RUNNER_TEMP/dist/SXSG-Native-fork.apk"
+
+          test -s "$RUNNER_TEMP/dist/SXSG-Native-fork.apk"
+          sha256sum "$RUNNER_TEMP/dist/SXSG-Native-fork.apk"
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: SXSG-Native-Android-APK
+          path: ${{ runner.temp }}/dist/SXSG-Native-fork.apk
+          if-no-files-found: error
+          retention-days: 7
